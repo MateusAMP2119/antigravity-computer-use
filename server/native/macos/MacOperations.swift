@@ -1703,8 +1703,52 @@ func macContractTest() throws {
     emit(["ok": true, "control_contract": 1, "checks": ["shared state codec", "own HUD chrome excluded from occlusion", "an app's own alert above layer 0 is a valid target", "typed characters carry text without modifiers", "saved approvals expire and are capped", "malformed state refusal", "canonical approval fingerprint", "sensitive action classification", "kernel process birth identity", "native idle/paused/stopped/expired/session/monitor/Stop refusals", "empty cleanup and malformed input-journal refusal", "held keys between calls: kept by cleanup, every release path ends the hold once", "official Phosphor resource rendering", "bar words, states and geometry; menu layout, page timing; drag band and spring", "capture visibility and dismissal lifecycle", "access tier enforcement for target and frontmost app", "conversation-scoped remembered approvals", "confirmed-only Stop clearing", "approval completion fenced by Stop and legacy pause", "shared motion curves", "access prompt layout and placement", "access card stays visible when the helper is inactive", "window glow falloff, mask, matching and levels", "glow lit inside on full-screen edges, entrance widens, panel never moved under the menu bar", "bar docks, drag landing and avoidance", "shared Cmd/Ctrl key rule through ICU", "pixel drags and unreachable click targets stay unnamed", "indexed clicks only where the control shows", "a refusal before the action keeps its code; a partly sent one never claims nothing was sent", "file pickers: exact folder chain and name, refusals before input", "panes scroll a control into view", "polyline stroke hops match Windows", "app rows: tiers, words, heading and scrolling details"], "hud_icon_assets": iconAssets, "hud_material": "ink_surface", "desktop_input_sent": false])
 }
 
+// Dual-cursor mode (Teams/Skydive style): keeps the human's real OS cursor
+// under their hand by snapping briefly to the target for physical clicks/drags
+// and silently warping back afterward while the guardian's overlay cursor glides
+// independently. Controlled by AGCU_DUAL_CURSOR or control-preferences.json.
+func macDualCursorEnabled() -> Bool {
+    if let env = ProcessInfo.processInfo.environment["AGCU_DUAL_CURSOR"] {
+        return env != "0" && env.lowercased() != "false"
+    }
+    if !MacFence.file.isEmpty {
+        let prefs = URL(fileURLWithPath: MacFence.file).deletingLastPathComponent().appendingPathComponent("control-preferences.json")
+        if let data = try? Data(contentsOf: prefs),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let flag = obj["dual_cursor"] as? Bool {
+            return flag
+        }
+    }
+    return true
+}
+
+// Wait briefly if the human is mid-click or mid-drag so we don't rip an active
+// button press out of their hand before borrowing the pointer.
+func macWaitHumanButtonUp(maxMs: Int = 800) throws {
+    let deadline = ProcessInfo.processInfo.systemUptime + Double(maxMs) / 1000.0
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        try MacFence.check()
+        let leftDown = CGEventSource.buttonState(.hidSystemState, button: .left)
+        let rightDown = CGEventSource.buttonState(.hidSystemState, button: .right)
+        if !leftDown && !rightDown { return }
+        Thread.sleep(forTimeInterval: 0.015)
+    }
+}
+
+// Silently puts the real macOS pointer back under the human's hand without
+// emitting stray mouseMoved events over intermediate windows.
+func macRestoreHumanCursor(_ saved: CGPoint?) {
+    guard let back = saved else { return }
+    CGWarpMouseCursorPosition(back)
+    CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+}
+
 func macMoveCursor(_ point: CGPoint, _ args: [String: Any]) throws -> [String: Any] {
     try macCheckTargetPoint(point, args)
+    if macDualCursorEnabled() {
+        try post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
+        return ["frames": 1, "duration_ms": 0, "animated": false, "dual_cursor": true]
+    }
     let from = CGEvent(source: nil)?.location ?? point
     let distance = hypot(point.x - from.x, point.y - from.y)
     let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || distance < 3 ? 0 : max(120, min(600, 100 + 10 * sqrt(distance)))
@@ -1804,11 +1848,15 @@ func macScroll(_ args: [String:Any]) throws -> [String:Any] {
         guard let shown = macVisibleCentre(element) else { throw AxonError("no_click_point","That control is scrolled out of view, so the wheel would turn over something else. No scroll was sent.","Scroll the pane around it instead, or use into_view where the control supports it.") }
         point = shown
     }
+    let dual = macDualCursorEnabled()
+    if dual { try macWaitHumanButtonUp() }
+    let saved = CGEvent(source: nil)?.location
+    defer { if dual { macRestoreHumanCursor(saved) } }
     _ = try macMoveCursor(point,args)
     try macCheckTargetPoint(point,args)
     let amount=Int32(int(args["amount"],-3)), horizontal=bool(args["horizontal"],false)
     try post(CGEvent(scrollWheelEvent2Source:nil,units:.line,wheelCount:2,wheel1:horizontal ? 0 : amount,wheel2:horizontal ? amount : 0,wheel3:0))
-    return ["method":"wheel","delta":amount]
+    return ["method":"wheel","delta":amount,"point":[Int(point.x),Int(point.y)]]
 }
 
 func macElementInWindow(_ element: AXUIElement, _ window: AXUIElement) -> Bool {
@@ -1852,6 +1900,10 @@ func macEnsureTyping(_ args: [String: Any]) throws {
                 guard let pt = macVisibleCentre(target) else {
                     throw AxonError("no_click_point", "That control did not take focus and is scrolled out of view, so a click would land on something else. No click and no text were sent.", "Scroll the pane around it until it shows, observe again, then type.")
                 }
+                let dual = macDualCursorEnabled()
+                if dual { try macWaitHumanButtonUp() }
+                let saved = CGEvent(source: nil)?.location
+                defer { if dual { macRestoreHumanCursor(saved) } }
                 _ = try macMoveCursor(pt, args)
                 try macCheckTargetPoint(pt, args)
                 let src = CGEventSource(stateID: .hidSystemState)
@@ -1865,6 +1917,10 @@ func macEnsureTyping(_ args: [String: Any]) throws {
         }
     } else if let pixels = pair(args["point"]) {
         let pt = CGPoint(x: Double(pixels[0]), y: Double(pixels[1]))
+        let dual = macDualCursorEnabled()
+        if dual { try macWaitHumanButtonUp() }
+        let saved = CGEvent(source: nil)?.location
+        defer { if dual { macRestoreHumanCursor(saved) } }
         _ = try macMoveCursor(pt, args)
         try macCheckTargetPoint(pt, args)
         let src = CGEventSource(stateID: .hidSystemState)

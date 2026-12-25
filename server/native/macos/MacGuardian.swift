@@ -458,11 +458,16 @@ final class MacGuardian: NSObject {
                    point.allSatisfy({ $0.doubleValue.isFinite && abs($0.doubleValue) < 100_000 }) {
                     at = MacWindowGlow.appKit(CGPoint(x: point[0].doubleValue, y: point[1].doubleValue))
                 }
+                if state == "active", (message["click_feedback"] as? Bool) == true {
+                    visuals.pulseAgentPointer()
+                }
                 if state == "active", let pid = (message["pid"] as? NSNumber)?.int32Value, pid > 0,
                    let rect = message["rect"] as? [NSNumber], rect.count == 4,
                    rect.allSatisfy({ $0.doubleValue.isFinite && abs($0.doubleValue) < 100_000 }),
                    let key = (try? macIdentity(pid))?["key"] as? String, grants.contains(key) {
                     visuals.glow(action: action, pid: pid, rect: CGRect(x: rect[0].doubleValue, y: rect[1].doubleValue, width: rect[2].doubleValue, height: rect[3].doubleValue), point: at)
+                } else if state == "active", let p = at {
+                    visuals.moveAgentPointer(to: p, pulse: ["click", "drag", "scroll"].contains(action))
                 }
             case "shutdown": if state != "idle" { stop("shutdown") }; visuals.hide(); watchdog?.terminate(); exit(0)
             case "prompt":

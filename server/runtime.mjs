@@ -140,7 +140,7 @@ const appNotice=(hotkey='Ctrl+Alt+F12')=>"Its screenshots and accessibility text
 // The screen point a native action reports having used, or null. Only two
 // whole numbers in a sane range are passed on to native controls.
 export function actionPoint(result){
-  const p=result?.point;
+  const p=result?.point??result?.to;
   return Array.isArray(p)&&p.length===2&&p.every(v=>Number.isInteger(v)&&Math.abs(v)<10000000)?[p[0],p[1]]:null;
 }
 // A timed key burst ("w:1200,w+a:800") holds keys for the sum of its segments.
@@ -1025,7 +1025,8 @@ export class Runtime {
       this.remaining--;
       // The target window rides along for the control bar and a per-window
       // glow; native accepts it only for an approved app.
-      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
+      const approach=actionPoint({point:payload.point??payload.from});
+      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...(approach?{point:approach}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
       // Frames during a timed burst: hide local controls that cannot be excluded
       // from capture, exactly as burst does, and always show them again. macOS
       // films only the target window (desktopIndependentWindow), so its bar is

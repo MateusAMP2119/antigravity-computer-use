@@ -128,6 +128,11 @@ final class MacVisuals: NSObject {
     private var slide: (from: CGPoint, to: CGPoint, at: Double, span: Double)?
     var cursorApplied: Bool { pointerFollow != nil }
     var pointerFollow: Timer?
+    var dualCursor = true
+    var cursorStyle: MacCursorStyle = .skydive
+    private var agentPoint: CGPoint?
+    private var agentGlide: (from: CGPoint, to: CGPoint, at: Double, span: Double)?
+    private var clickPulseAt: Double = 0
     static let barSize = CGSize(width: MacBarArt.width, height: MacBarArt.height)
 
     func makePanel(_ frame: NSRect, clickThrough: Bool) -> NSPanel {
@@ -154,6 +159,16 @@ final class MacVisuals: NSObject {
         loadPlacement()
         let value = (try? Data(contentsOf: dir.appendingPathComponent("control-preferences.json"))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         recordVisuals = (value?["record_visuals"] as? Bool) == true
+        if let envDual = ProcessInfo.processInfo.environment["AGCU_DUAL_CURSOR"] {
+            dualCursor = envDual != "0" && envDual.lowercased() != "false"
+        } else if let savedDual = value?["dual_cursor"] as? Bool {
+            dualCursor = savedDual
+        } else {
+            dualCursor = true
+        }
+        if let savedStyle = value?["cursor_style"] as? String, let parsed = MacCursorStyle(rawValue: savedStyle) {
+            cursorStyle = parsed
+        }
     }
     func build() {
         guard panel == nil else { return }
@@ -169,11 +184,10 @@ final class MacVisuals: NSObject {
         view.onSettings = { [weak self] in self?.openMenu() }
         p.contentView = view; panel = p; barView = view
         menu.onChoose = { [weak self] id in self?.menuChosen(id) }
-        let side = MacPointerView.side
-        let cursor = makePanel(NSRect(x: 0, y: 0, width: side, height: side), clickThrough: true)
+        let cursor = makePanel(NSRect(x: 0, y: 0, width: MacPointerView.width, height: MacPointerView.height), clickThrough: true)
         // Above every window and menu, like the pointer it stands in for.
         cursor.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.cursorWindow)))
-        cursor.contentView = MacPointerView(frame: NSRect(x: 0, y: 0, width: side, height: side)); pointer = cursor
+        cursor.contentView = MacPointerView(frame: NSRect(x: 0, y: 0, width: MacPointerView.width, height: MacPointerView.height)); pointer = cursor
         applyRecordingPreference()
         writeHudBounds(p.frame)
     }
@@ -211,27 +225,76 @@ final class MacVisuals: NSObject {
         }
         if state == "active" && !captureHidden && !prompting { applyCursor(); animate() }
     }
-    // The agent's pointer: the Windows pointer glow (DesktopVisuals.cs
-    // Pointer) follows the real macOS arrow at display rate while the agent
-    // works. Windows also swaps the arrow for its dart; macOS does not let a
-    // background helper hide or replace the system arrow (tested on macOS
-    // 26.6: SetsCursorInBackground plus CGDisplayHideCursor both report
-    // success and the arrow stays), so a drawn dart would be a second arrow.
-    // The glow is drawn around the real arrow instead: one arrow, lit.
+    // In dual-cursor mode (default), the agent renders its own independent
+    // Skydive-style overlay cursor that glides to the agent's action targets
+    // while your real macOS pointer stays free under your hand. In single-cursor
+    // mode, the glow follows the real macOS arrow at display rate.
     func applyCursor() {
-        guard pointerFollow == nil, let pointer = pointer, let view = pointer.contentView as? MacPointerView else { return }
-        view.dart = false; view.needsDisplay = true
+        guard let pointer = pointer, let view = pointer.contentView as? MacPointerView else { return }
+        view.style = cursorStyle
+        view.label = hostName.isEmpty ? "Computer Use" : hostName
+        view.dart = dualCursor
+        view.needsDisplay = true
+        if dualCursor && agentPoint == nil { agentPoint = NSEvent.mouseLocation }
         placePointer(); pointer.orderFrontRegardless()
-        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.placePointer() }
+        guard pointerFollow == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.stepPointer() }
         RunLoop.main.add(timer, forMode: .common); pointerFollow = timer
+    }
+    func moveAgentPointer(to appKitPoint: CGPoint, pulse: Bool) {
+        let now = CACurrentMediaTime()
+        if pulse { clickPulseAt = now }
+        guard dualCursor else { return }
+        let current = agentPoint ?? appKitPoint
+        let distance = hypot(appKitPoint.x - current.x, appKitPoint.y - current.y)
+        if MacDesign.reduceMotion || distance < 2 {
+            agentGlide = nil; agentPoint = appKitPoint
+        } else {
+            let span = max(0.11, min(0.26, 0.08 + Double(distance) / 3600.0))
+            agentGlide = (from: current, to: appKitPoint, at: now, span: span)
+        }
+        if state == "active" && !captureHidden && !prompting {
+            if pointerFollow == nil { applyCursor() } else { stepPointer(); pointer?.orderFrontRegardless() }
+        }
+    }
+    func pulseAgentPointer() {
+        clickPulseAt = CACurrentMediaTime()
+        if dualCursor, let view = pointer?.contentView as? MacPointerView {
+            view.pulse = 0.01; view.needsDisplay = true
+        }
+    }
+    func stepPointer() {
+        let now = CACurrentMediaTime()
+        if dualCursor {
+            if let glide = agentGlide {
+                let t = (now - glide.at) / glide.span
+                if t >= 1 {
+                    agentGlide = nil; agentPoint = glide.to
+                } else {
+                    let e = CGFloat(MacDesign.easeInOut(t))
+                    agentPoint = CGPoint(x: glide.from.x + (glide.to.x - glide.from.x) * e,
+                                         y: glide.from.y + (glide.to.y - glide.from.y) * e)
+                }
+            }
+            if let view = pointer?.contentView as? MacPointerView {
+                let elapsed = clickPulseAt > 0 ? now - clickPulseAt : 1
+                let nextPulse: CGFloat = elapsed >= 0 && elapsed < 0.34 ? CGFloat(elapsed / 0.34) : 0
+                if abs(view.pulse - nextPulse) > 0.005 || (nextPulse == 0 && view.pulse != 0) {
+                    view.pulse = nextPulse; view.needsDisplay = true
+                }
+            }
+        }
+        placePointer()
     }
     // The surface's hot spot sits on the pointer's.
     func placePointer() {
-        let point = NSEvent.mouseLocation, tip = MacPointerView.tip
-        pointer?.setFrameOrigin(NSPoint(x: (point.x - tip.x).rounded(), y: (point.y - (MacPointerView.side - tip.y)).rounded()))
+        let point = dualCursor ? (agentPoint ?? NSEvent.mouseLocation) : NSEvent.mouseLocation
+        let tip = MacPointerView.tip
+        pointer?.setFrameOrigin(NSPoint(x: (point.x - tip.x).rounded(), y: (point.y - (MacPointerView.height - tip.y)).rounded()))
     }
     func releaseCursor() {
         pointerFollow?.invalidate(); pointerFollow = nil
+        agentGlide = nil; agentPoint = nil; clickPulseAt = 0
         pointer?.orderOut(nil)
     }
     func hide() {
@@ -274,7 +337,10 @@ final class MacVisuals: NSObject {
     // The runtime names its host. The icon is decorative and read from the
     // host's own app bundle; a name over 40 characters is ignored.
     func setHost(name: String?, path: String?) {
-        if let name = name, !name.isEmpty, name.count <= 40, name != hostName { hostName = name; refreshBar() }
+        if let name = name, !name.isEmpty, name.count <= 40, name != hostName {
+            hostName = name; refreshBar()
+            if let view = pointer?.contentView as? MacPointerView { view.label = name; view.needsDisplay = true }
+        }
         guard let path = path, path != hostPath, path.utf8.count <= 1024 else { return }
         hostPath = path
         var bundle = URL(fileURLWithPath: path)
@@ -306,8 +372,14 @@ final class MacVisuals: NSObject {
         guard state == "active", !captureHidden,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
               let (id, bounds) = MacWindowGlow.matchWindow(pid: pid, rect: rect, list: list) else { return }
+        let appKitBounds = MacWindowGlow.appKit(bounds)
         let pointed = ["click", "move", "drag", "scroll"].contains(action)
-        windowGlow.show(windowID: id, frame: MacWindowGlow.appKit(bounds), point: point ?? (pointed ? NSEvent.mouseLocation : nil), pulse: action != "observe")
+        let targetPoint = point ?? (dualCursor ? (agentPoint ?? CGPoint(x: appKitBounds.midX, y: appKitBounds.midY)) : (pointed ? NSEvent.mouseLocation : nil))
+        if dualCursor {
+            if let p = point { moveAgentPointer(to: p, pulse: ["click", "drag", "scroll"].contains(action)) }
+            else if agentPoint == nil { moveAgentPointer(to: CGPoint(x: appKitBounds.midX, y: appKitBounds.midY), pulse: false) }
+        }
+        windowGlow.show(windowID: id, frame: appKitBounds, point: targetPoint, pulse: action != "observe")
     }
     func animate() {
         if captureHidden || state != "active" { return }
@@ -318,8 +390,8 @@ final class MacVisuals: NSObject {
             if pointer?.isVisible != true { pointer?.orderFrontRegardless() }
             if Date().timeIntervalSince(hoverChecked) >= 0.15 {
                 hoverChecked=Date();var insertion=false
-                if let location=CGEvent(source:nil)?.location,
-                   let element=elementAt(Int(location.x),Int(location.y)) {
+                if let location = dualCursor ? agentPoint : CGEvent(source: nil)?.location,
+                   let element = elementAt(Int(location.x), Int(dualCursor ? ((NSScreen.screens.first?.frame.maxY ?? 0) - location.y) : location.y)) {
                     var pid: pid_t=0
                     if AXUIElementGetPid(element,&pid) == .success,
                        let identity=try? macIdentity(pid, patient:false), let key=identity["key"] as? String,
@@ -356,6 +428,8 @@ final class MacVisuals: NSObject {
          MacMenuItem(id: 2, text: "Move bar", note: Self.dockLabel(dock), chevron: true),
          // One press steps to the next level; the glow changes at once.
          MacMenuItem(id: 3, text: "Glow brightness", note: windowGlow.level.title),
+         MacMenuItem(id: 4, text: "Dual cursor", ticks: true, checked: dualCursor),
+         MacMenuItem(id: 5, text: "Cursor style", note: cursorStyle.title),
          MacMenuItem(kind: "rule"), MacMenuItem(kind: "foot")]
     }
     func dockMenu() -> [MacMenuItem] {
@@ -370,6 +444,16 @@ final class MacVisuals: NSObject {
         case 3:
             windowGlow.level = windowGlow.level == .soft ? .medium : windowGlow.level == .medium ? .bright : .soft
             if let dir = preferenceDirectory { windowGlow.level.save(in: dir) }
+            menu.refresh(mainMenu())
+        case 4:
+            dualCursor.toggle()
+            savePreference("dual_cursor", dualCursor)
+            if state == "active" && !captureHidden && !prompting { applyCursor() }
+            menu.refresh(mainMenu())
+        case 5:
+            cursorStyle = cursorStyle.next
+            savePreference("cursor_style", cursorStyle.rawValue)
+            if let view = pointer?.contentView as? MacPointerView { view.style = cursorStyle; view.needsDisplay = true }
             menu.refresh(mainMenu())
         case 10..<(10 + MacBarPlacement.docks.count): menu.dismiss(atOnce: false); moveToDock(MacBarPlacement.docks[id - 10])
         case 20: menu.dismiss(atOnce: false); moveToDock("top-centre")
@@ -526,20 +610,40 @@ final class MacVisuals: NSObject {
     deinit { releaseCursor() }
 }
 
+enum MacCursorStyle: String, CaseIterable {
+    case skydive, prism, classic
+    var title: String {
+        switch self {
+        case .skydive: return "Skydive"
+        case .prism: return "Prism"
+        case .classic: return "Classic"
+        }
+    }
+    var next: MacCursorStyle {
+        switch self {
+        case .skydive: return .prism
+        case .prism: return .classic
+        case .classic: return .skydive
+        }
+    }
+}
+
 final class MacPointerView: NSView {
-    // A 96 pt surface with the hot spot at its middle, as the Windows pointer overlay.
+    // 96 pt kept for legacy single-cursor previews; live dual-cursor surface
+    // gives room for the Skydive pointer, click ripple, and floating agent pill.
     static let side: CGFloat = 96
+    static let width: CGFloat = 228
+    static let height: CGFloat = 112
     static let tip = CGPoint(x: 48, y: 48)
-    var textInsertion=false
-    // The dart is drawn only for the bench pictures; live, the real arrow shows.
+    var textInsertion = false
     var dart = true
+    var style: MacCursorStyle = .skydive
+    var label: String = "Computer Use"
+    var pulse: CGFloat = 0
     override var isFlipped: Bool { true }
-    override func draw(_ dirtyRect: NSRect) {
-        // The glow: two soft halos in the glow's first tone, a Gaussian falloff
-        // from the centre, a little below and right of the tip (Pointer()).
-        let tone = MacGlowShape.tones[0], base = NSColor(srgbRed: CGFloat(tone.0) / 255, green: CGFloat(tone.1) / 255, blue: CGFloat(tone.2) / 255, alpha: 1)
-        let centre = NSPoint(x: 54, y: 56)
-        for (radius, color, peak) in [(CGFloat(38), base, 78.0), (CGFloat(18), base.blended(withFraction: 0.35, of: .white) ?? base, 104.0)] {
+
+    private func drawRadialGlow(at centre: NSPoint, layers: [(CGFloat, NSColor, Double)]) {
+        for (radius, color, peak) in layers {
             let stops = (0...6).map { i -> (NSColor, CGFloat) in
                 let p = CGFloat(i) / 6, r = 1 - p
                 let factor = i == 0 ? 0 : exp(-(r / 0.52) * (r / 0.52))
@@ -548,30 +652,161 @@ final class MacPointerView: NSView {
             NSGradient(colors: stops.map { $0.0 }, atLocations: stops.map { $0.1 }, colorSpace: .sRGB)?
                 .draw(fromCenter: centre, radius: 0, toCenter: centre, radius: radius, options: [])
         }
+    }
+
+    private func drawRipple() {
+        guard pulse > 0 && pulse < 1 else { return }
+        let ease = 1 - pow(1 - pulse, 2.2)
+        let alpha = pow(1 - pulse, 1.5)
+        let radius = 6 + 30 * ease
+        let ringColor: NSColor = style == .prism
+            ? NSColor(srgbRed: 192 / 255, green: 132 / 255, blue: 252 / 255, alpha: 0.9 * alpha)
+            : NSColor(srgbRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 0.9 * alpha)
+        let outer = NSBezierPath(ovalIn: NSRect(x: MacPointerView.tip.x - radius, y: MacPointerView.tip.y - radius, width: radius * 2, height: radius * 2))
+        ringColor.setStroke(); outer.lineWidth = 2.0 * (1 - 0.55 * ease); outer.stroke()
+        let innerRadius = max(2, radius * 0.56)
+        let inner = NSBezierPath(ovalIn: NSRect(x: MacPointerView.tip.x - innerRadius, y: MacPointerView.tip.y - innerRadius, width: innerRadius * 2, height: innerRadius * 2))
+        NSColor.white.withAlphaComponent(0.65 * alpha).setStroke(); inner.lineWidth = 1.1; inner.stroke()
+    }
+
+    private func drawPill(text raw: String, dark: Bool, accent: NSColor, border: NSColor) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = trimmed.isEmpty ? "Computer Use" : (trimmed.count > 18 ? String(trimmed.prefix(17)) + "…" : trimmed)
+        let font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        let textColor = dark ? NSColor(srgbRed: 241 / 255, green: 245 / 255, blue: 249 / 255, alpha: 0.98) : NSColor(srgbRed: 248 / 255, green: 250 / 255, blue: 252 / 255, alpha: 0.98)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
+        let textSize = NSAttributedString(string: text, attributes: attrs).size()
+        let pillH: CGFloat = 21
+        let dotSpace: CGFloat = 15
+        let pillW = min(152, max(54, ceil(textSize.width) + dotSpace + 16))
+        let pillRect = NSRect(x: MacPointerView.tip.x + 15, y: MacPointerView.tip.y + 22, width: pillW, height: pillH)
+        let pill = NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2)
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -2.5)
+        shadow.shadowBlurRadius = 6
+        shadow.shadowColor = NSColor(srgbRed: 6 / 255, green: 10 / 255, blue: 24 / 255, alpha: 0.42)
+        shadow.set()
+        let fillTop = dark
+            ? NSColor(srgbRed: 15 / 255, green: 23 / 255, blue: 42 / 255, alpha: 0.92)
+            : NSColor(srgbRed: 30 / 255, green: 27 / 255, blue: 75 / 255, alpha: 0.90)
+        fillTop.setFill()
+        pill.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let sheenStart = dark
+            ? NSColor(srgbRed: 30 / 255, green: 41 / 255, blue: 59 / 255, alpha: 0.92)
+            : NSColor(srgbRed: 55 / 255, green: 48 / 255, blue: 163 / 255, alpha: 0.88)
+        let sheenEnd = dark
+            ? NSColor(srgbRed: 11 / 255, green: 15 / 255, blue: 29 / 255, alpha: 0.95)
+            : NSColor(srgbRed: 24 / 255, green: 20 / 255, blue: 58 / 255, alpha: 0.94)
+        NSGradient(starting: sheenStart, ending: sheenEnd)?.draw(in: pill, angle: 90)
+        border.setStroke(); pill.lineWidth = 1.05; pill.stroke()
+
+        // Glowing status dot inside the pill.
+        let dotCenter = NSPoint(x: pillRect.minX + 10.5, y: pillRect.midY)
+        drawRadialGlow(at: dotCenter, layers: [(6.5, accent, 150.0)])
+        let dot = NSBezierPath(ovalIn: NSRect(x: dotCenter.x - 2.7, y: dotCenter.y - 2.7, width: 5.4, height: 5.4))
+        accent.setFill(); dot.fill()
+        let dotCore = NSBezierPath(ovalIn: NSRect(x: dotCenter.x - 1.1, y: dotCenter.y - 1.1, width: 2.2, height: 2.2))
+        NSColor.white.withAlphaComponent(0.9).setFill(); dotCore.fill()
+
+        let textRect = NSRect(x: pillRect.minX + 18.5, y: pillRect.minY + (pillH - textSize.height) / 2 - 0.5, width: pillW - 24, height: textSize.height)
+        NSAttributedString(string: text, attributes: attrs).draw(in: textRect)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let tone = MacGlowShape.tones[0], base = NSColor(srgbRed: CGFloat(tone.0) / 255, green: CGFloat(tone.1) / 255, blue: CGFloat(tone.2) / 255, alpha: 1)
+        let centre = NSPoint(x: 54, y: 56)
+        switch style {
+        case .skydive:
+            let sky = NSColor(srgbRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
+            let indigo = NSColor(srgbRed: 129 / 255, green: 140 / 255, blue: 248 / 255, alpha: 1)
+            drawRadialGlow(at: centre, layers: [(40, indigo, 74.0), (22, sky, 108.0)])
+        case .prism:
+            let cyan = NSColor(srgbRed: 34 / 255, green: 211 / 255, blue: 238 / 255, alpha: 1)
+            let orchid = NSColor(srgbRed: 192 / 255, green: 132 / 255, blue: 252 / 255, alpha: 1)
+            drawRadialGlow(at: centre, layers: [(42, orchid, 82.0), (22, cyan, 114.0)])
+        case .classic:
+            drawRadialGlow(at: centre, layers: [(38, base, 78.0), (18, base.blended(withFraction: 0.35, of: .white) ?? base, 104.0)])
+        }
+
+        drawRipple()
         guard dart else { return }
+
         NSGraphicsContext.saveGraphicsState()
         let move = NSAffineTransform(); move.translateX(by: MacPointerView.tip.x - 4, yBy: MacPointerView.tip.y - 2); move.concat()
         if textInsertion {
-            let p=NSBezierPath();p.move(to:NSPoint(x:4,y:3));p.line(to:NSPoint(x:4,y:28))
-            p.move(to:NSPoint(x:0,y:3));p.line(to:NSPoint(x:8,y:3));p.move(to:NSPoint(x:0,y:28));p.line(to:NSPoint(x:8,y:28))
-            NSColor(calibratedWhite:0.12,alpha:0.95).setStroke();p.lineWidth=4;p.stroke()
-            NSColor(calibratedRed:0.84,green:0.93,blue:0.98,alpha:1).setStroke();p.lineWidth=1.8;p.stroke()
-            NSGraphicsContext.restoreGraphicsState(); return
+            let p = NSBezierPath(); p.move(to: NSPoint(x: 4, y: 3)); p.line(to: NSPoint(x: 4, y: 28))
+            p.move(to: NSPoint(x: 0, y: 3)); p.line(to: NSPoint(x: 8, y: 3)); p.move(to: NSPoint(x: 0, y: 28)); p.line(to: NSPoint(x: 8, y: 28))
+            NSColor(calibratedWhite: 0.12, alpha: 0.95).setStroke(); p.lineWidth = 4; p.stroke()
+            NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 1).setStroke(); p.lineWidth = 1.9; p.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+            if style == .skydive {
+                drawPill(text: label, dark: true, accent: NSColor(srgbRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1), border: NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 0.55))
+            } else if style == .prism {
+                drawPill(text: label, dark: false, accent: NSColor(srgbRed: 232 / 255, green: 121 / 255, blue: 249 / 255, alpha: 1), border: NSColor(srgbRed: 192 / 255, green: 132 / 255, blue: 252 / 255, alpha: 0.65))
+            }
+            return
         }
-        let p = NSBezierPath(); p.move(to: NSPoint(x: 4, y: 2)); p.line(to: NSPoint(x: 28, y: 16))
-        p.curve(to: NSPoint(x: 27.8, y: 18.2), controlPoint1: NSPoint(x: 29.5, y: 17), controlPoint2: NSPoint(x: 29, y: 18))
-        p.line(to: NSPoint(x: 17.3, y: 19.6)); p.line(to: NSPoint(x: 11.8, y: 28.5))
-        p.curve(to: NSPoint(x: 9.6, y: 27.8), controlPoint1: NSPoint(x: 11, y: 29.8), controlPoint2: NSPoint(x: 9.9, y: 29.3))
+
+        // Sculpted modern agent dart with sharp tip at (4, 2) -> aligned to tip.
+        let p = NSBezierPath()
+        p.move(to: NSPoint(x: 4, y: 2))
+        p.line(to: NSPoint(x: 27.5, y: 15.2))
+        p.curve(to: NSPoint(x: 27.2, y: 17.6), controlPoint1: NSPoint(x: 29.1, y: 16.2), controlPoint2: NSPoint(x: 28.8, y: 17.4))
+        p.line(to: NSPoint(x: 16.8, y: 19.2))
+        p.line(to: NSPoint(x: 11.4, y: 28.2))
+        p.curve(to: NSPoint(x: 9.2, y: 27.5), controlPoint1: NSPoint(x: 10.6, y: 29.5), controlPoint2: NSPoint(x: 9.5, y: 29.0))
         p.close()
-        let shadow = NSShadow(); shadow.shadowOffset = NSSize(width: 0.4, height: -1.1); shadow.shadowBlurRadius = 1.5
-        shadow.shadowColor = NSColor(srgbRed: 19 / 255, green: 30 / 255, blue: 42 / 255, alpha: 125 / 255); NSGraphicsContext.saveGraphicsState(); shadow.set()
-        NSColor.white.setFill(); p.fill(); NSGraphicsContext.restoreGraphicsState()
-        NSGradient(starting: NSColor(srgbRed: 250 / 255, green: 251 / 255, blue: 252 / 255, alpha: 1), ending: NSColor(srgbRed: 130 / 255, green: 175 / 255, blue: 201 / 255, alpha: 1))?.draw(in: p, angle: 55)
-        let facet = NSBezierPath(); facet.move(to: NSPoint(x: 5, y: 4)); facet.line(to: NSPoint(x: 17.3, y: 19.6)); facet.line(to: NSPoint(x: 10.8, y: 27.4)); facet.close()
-        NSColor(srgbRed: 60 / 255, green: 113 / 255, blue: 148 / 255, alpha: 100 / 255).setFill(); facet.fill()
-        NSColor(srgbRed: 27 / 255, green: 39 / 255, blue: 53 / 255, alpha: 240 / 255).setStroke(); p.lineWidth = 1.25; p.lineJoinStyle = .round; p.stroke()
-        let crease = NSBezierPath(); crease.move(to: NSPoint(x: 5, y: 4)); crease.line(to: NSPoint(x: 17.3, y: 19.6))
-        NSColor(srgbRed: 46 / 255, green: 80 / 255, blue: 106 / 255, alpha: 95 / 255).setStroke(); crease.lineWidth = 0.8; crease.stroke()
+
+        let shadow = NSShadow(); shadow.shadowOffset = NSSize(width: 0.5, height: -1.8); shadow.shadowBlurRadius = 3.5
+        shadow.shadowColor = NSColor(srgbRed: 8 / 255, green: 15 / 255, blue: 32 / 255, alpha: 0.48)
+        NSGraphicsContext.saveGraphicsState(); shadow.set()
+        NSColor.black.setFill(); p.fill(); NSGraphicsContext.restoreGraphicsState()
+
+        switch style {
+        case .skydive:
+            // Deep obsidian-indigo body with crisp sky-white luminous rim.
+            NSGradient(colors: [
+                NSColor(srgbRed: 30 / 255, green: 41 / 255, blue: 59 / 255, alpha: 1),
+                NSColor(srgbRed: 15 / 255, green: 23 / 255, blue: 42 / 255, alpha: 1),
+                NSColor(srgbRed: 30 / 255, green: 27 / 255, blue: 75 / 255, alpha: 1),
+            ])?.draw(in: p, angle: 55)
+            // Left bevel sheen for crisp 3D depth.
+            let facet = NSBezierPath(); facet.move(to: NSPoint(x: 4.8, y: 3.4)); facet.line(to: NSPoint(x: 16.8, y: 19.2)); facet.line(to: NSPoint(x: 10.5, y: 27.1)); facet.close()
+            NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 0.22).setFill(); facet.fill()
+            // High-contrast luminous rim so it reads crisply on both dark and light apps.
+            NSColor(srgbRed: 224 / 255, green: 242 / 255, blue: 254 / 255, alpha: 0.98).setStroke(); p.lineWidth = 1.75; p.lineJoinStyle = .round; p.stroke()
+            let crease = NSBezierPath(); crease.move(to: NSPoint(x: 5.2, y: 3.8)); crease.line(to: NSPoint(x: 16.5, y: 18.8))
+            NSColor(srgbRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 0.55).setStroke(); crease.lineWidth = 0.9; crease.stroke()
+        case .prism:
+            // Luminous white-to-cyan-to-violet glass dart.
+            NSGradient(colors: [
+                NSColor(srgbRed: 248 / 255, green: 250 / 255, blue: 252 / 255, alpha: 1),
+                NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 1),
+                NSColor(srgbRed: 167 / 255, green: 139 / 255, blue: 250 / 255, alpha: 1),
+            ])?.draw(in: p, angle: 50)
+            let facet = NSBezierPath(); facet.move(to: NSPoint(x: 4.8, y: 3.4)); facet.line(to: NSPoint(x: 16.8, y: 19.2)); facet.line(to: NSPoint(x: 10.5, y: 27.1)); facet.close()
+            NSColor(srgbRed: 99 / 255, green: 102 / 255, blue: 241 / 255, alpha: 0.30).setFill(); facet.fill()
+            NSColor(srgbRed: 30 / 255, green: 27 / 255, blue: 75 / 255, alpha: 0.95).setStroke(); p.lineWidth = 1.45; p.lineJoinStyle = .round; p.stroke()
+            let crease = NSBezierPath(); crease.move(to: NSPoint(x: 5.2, y: 3.8)); crease.line(to: NSPoint(x: 16.5, y: 18.8))
+            NSColor.white.withAlphaComponent(0.75).setStroke(); crease.lineWidth = 0.9; crease.stroke()
+        case .classic:
+            NSGradient(starting: NSColor(srgbRed: 250 / 255, green: 251 / 255, blue: 252 / 255, alpha: 1), ending: NSColor(srgbRed: 130 / 255, green: 175 / 255, blue: 201 / 255, alpha: 1))?.draw(in: p, angle: 55)
+            let facet = NSBezierPath(); facet.move(to: NSPoint(x: 5, y: 4)); facet.line(to: NSPoint(x: 16.8, y: 19.2)); facet.line(to: NSPoint(x: 10.5, y: 27.1)); facet.close()
+            NSColor(srgbRed: 60 / 255, green: 113 / 255, blue: 148 / 255, alpha: 100 / 255).setFill(); facet.fill()
+            NSColor(srgbRed: 27 / 255, green: 39 / 255, blue: 53 / 255, alpha: 240 / 255).setStroke(); p.lineWidth = 1.25; p.lineJoinStyle = .round; p.stroke()
+            let crease = NSBezierPath(); crease.move(to: NSPoint(x: 5, y: 4)); crease.line(to: NSPoint(x: 16.8, y: 19.2))
+            NSColor(srgbRed: 46 / 255, green: 80 / 255, blue: 106 / 255, alpha: 95 / 255).setStroke(); crease.lineWidth = 0.8; crease.stroke()
+        }
         NSGraphicsContext.restoreGraphicsState()
+
+        if style == .skydive {
+            drawPill(text: label, dark: true, accent: NSColor(srgbRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1), border: NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 0.55))
+        } else if style == .prism {
+            drawPill(text: label, dark: false, accent: NSColor(srgbRed: 232 / 255, green: 121 / 255, blue: 249 / 255, alpha: 1), border: NSColor(srgbRed: 192 / 255, green: 132 / 255, blue: 252 / 255, alpha: 0.65))
+        }
     }
 }

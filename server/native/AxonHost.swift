@@ -956,15 +956,20 @@ func opClick(_ a: [String: Any]) throws -> [String: Any] {
     if waited > 0 { res["waited_for_user_ms"] = waited }
     try checkStop()
     try macBringToFront(a)
+    let dual = macDualCursorEnabled()
+    let m = modeOf(a)
+    let restoreCursor = dual || bool(a["park_cursor"], false) || (m != "take" && m != "exclusive")
+    if dual { try macWaitHumanButtonUp() }
+    let saved = CGEvent(source: nil)?.location
+    defer { if restoreCursor { macRestoreHumanCursor(saved) } }
     res["motion"] = try macMoveCursor(point, a)
     try macCheckTargetPoint(point, a)
 
-    let saved = CGEvent(source: nil)?.location
     let src = CGEventSource(stateID: .hidSystemState)
     let (downType, upType, _, cgButton) = mouseTypes(button)
 
     try post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
-    Thread.sleep(forTimeInterval: 0.02)
+    Thread.sleep(forTimeInterval: dual ? 0.008 : 0.02)
     for n in 1...clicks {
         if let d = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: cgButton) {
             d.setIntegerValueField(.mouseEventClickState, value: Int64(n))
@@ -978,12 +983,9 @@ func opClick(_ a: [String: Any]) throws -> [String: Any] {
         if n < clicks { Thread.sleep(forTimeInterval: 0.06) }
     }
 
-    // take and exclusive both mean "drive it"; only the courtesy modes put the
-    // pointer back where the user left it.
-    let m = modeOf(a)
-    if m != "take" && m != "exclusive", let back = saved {
-        Thread.sleep(forTimeInterval: 0.02)
-        try post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: back, mouseButton: .left))
+    if restoreCursor, saved != nil {
+        Thread.sleep(forTimeInterval: 0.01)
+        macRestoreHumanCursor(saved)
         res["cursor_restored"] = true
     }
     res["method"] = "physical"
@@ -1061,7 +1063,12 @@ func opDrag(_ a: [String: Any]) throws -> [String: Any] {
                             "Call focus on it first, or pass mode:\"take\".")
         }
     }
+    let dual = macDualCursorEnabled()
+    let dragMode = modeOf(a)
+    let restoreCursor = dual || (dragMode != "take" && dragMode != "exclusive")
+    if dual { try macWaitHumanButtonUp() }
     let saved = CGEvent(source: nil)?.location
+    defer { if restoreCursor { macRestoreHumanCursor(saved) } }
     let src = CGEventSource(stateID: .hidSystemState)
     let (downType, upType, dragType, cgButton) = mouseTypes(button)
     let start = CGPoint(x: Double(from[0]), y: Double(from[1]))
@@ -1082,10 +1089,9 @@ func opDrag(_ a: [String: Any]) throws -> [String: Any] {
     Thread.sleep(forTimeInterval: Double(holdMs) / 1000.0)
     let end = CGPoint(x: Double(to[0]), y: Double(to[1]))
     try post(CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: end, mouseButton: cgButton))
-    Thread.sleep(forTimeInterval: 0.03)
-    let m = modeOf(a)
-    if m != "take" && m != "exclusive", let back = saved {
-        try post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: back, mouseButton: .left))
+    Thread.sleep(forTimeInterval: 0.02)
+    if restoreCursor, saved != nil {
+        macRestoreHumanCursor(saved)
         res["cursor_restored"] = true
     }
     res["from"] = from
@@ -2046,7 +2052,7 @@ func dispatchOp(_ op: String, _ a: [String: Any]) throws -> [String: Any] {
     case "launch": return try macLaunch(a)
     case "move":
         guard let point = pair(a["point"]) else { throw AxonError("bad_point", "Move needs an observed point.") }
-        return ["motion": try macMoveCursor(CGPoint(x: point[0], y: point[1]), a), "clicked": false]
+        return ["motion": try macMoveCursor(CGPoint(x: point[0], y: point[1]), a), "clicked": false, "point": [point[0], point[1]]]
     case "fit_window": return try macFitWindow(a)
     case "window_state": return try macWindowState(a)
     case "resize_window": return try macResizeWindow(a)

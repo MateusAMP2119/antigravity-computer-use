@@ -652,18 +652,25 @@ enum MacBarBench {
         func model(_ state: String, prompting: Bool = false, activity: String = "", low: Bool = false, reason: String = "", ended: Bool = false) -> MacBarModel {
             MacBarModel.make(state: state, prompting: prompting, host: host, activity: activity, lowTime: low, reason: reason, ended: ended)
         }
-        // The agent's pointer glow on dark and light: alone (what is drawn live,
-        // around the real arrow) and with the Windows dart for comparison.
+        // The agent's pointer styles on dark and light backgrounds.
         for (name, background) in [("dark", NSColor(srgbRed: 31 / 255, green: 33 / 255, blue: 40 / 255, alpha: 1)), ("light", NSColor(white: 0.96, alpha: 1))] {
-            for dart in [true, false] {
-                let path = (directory as NSString).appendingPathComponent("pointer-\(dart ? "dart" : "halo")-\(name).png")
-                try png(CGSize(width: MacPointerView.side, height: MacPointerView.side), to: path) {
-                    background.setFill(); NSRect(x: 0, y: 0, width: MacPointerView.side, height: MacPointerView.side).fill()
-                    let view = MacPointerView(frame: NSRect(x: 0, y: 0, width: MacPointerView.side, height: MacPointerView.side)); view.dart = dart
+            for style in MacCursorStyle.allCases {
+                let path = (directory as NSString).appendingPathComponent("pointer-\(style.rawValue)-\(name).png")
+                try png(CGSize(width: MacPointerView.width, height: MacPointerView.height), to: path) {
+                    background.setFill(); NSRect(x: 0, y: 0, width: MacPointerView.width, height: MacPointerView.height).fill()
+                    let view = MacPointerView(frame: NSRect(x: 0, y: 0, width: MacPointerView.width, height: MacPointerView.height))
+                    view.dart = true; view.style = style; view.label = "Antigravity"; view.pulse = 0.28
                     view.draw(view.bounds)
                 }
                 written.append(path)
             }
+            let haloPath = (directory as NSString).appendingPathComponent("pointer-halo-\(name).png")
+            try png(CGSize(width: MacPointerView.side, height: MacPointerView.side), to: haloPath) {
+                background.setFill(); NSRect(x: 0, y: 0, width: MacPointerView.side, height: MacPointerView.side).fill()
+                let view = MacPointerView(frame: NSRect(x: 0, y: 0, width: MacPointerView.side, height: MacPointerView.side)); view.dart = false
+                view.draw(view.bounds)
+            }
+            written.append(haloPath)
         }
         try bar("ready", model("idle"))
         try bar("working", model("active"))
