@@ -62,8 +62,26 @@ export function compact(result,dir){
 export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shutdown',idleTimeoutMs=15*60000,idleCheckMs=10000,requireTaskOwnership=runtime===undefined,requireGlobalCoordination=runtime===undefined,taskCoordinator,signalExit=code=>process.exit(code)}={}){
   if(!['release','shutdown'].includes(idlePolicy))throw Error('Invalid listener idle policy.');
   fs.mkdirSync(directory,{recursive:true});
-  const ownership=await acquireServiceLease(directory);let ownershipLost=false,initialized=false;
-  ownership.on('lost',()=>{ownershipLost=true;Promise.resolve().then(()=>runtime?.stop?.({ownershipLost:true})).catch(()=>{});});
+  const ownership=await acquireServiceLease(directory);let ownershipLost=false,initialized=false,readyToServe=false;
+  let inFlight=0,retireIdlePending=false;
+  const canRetireIdle=()=>{
+    if(!readyToServe||busy||closing||humanEnding||taskOwnership?.owner?.used)return false;
+    let st;try{st=runtime?.status?.();}catch{return false;}
+    return !!st&&st.state==='idle'&&st.task_open===false&&!(st.approved_apps?.length)&&st.recovered_task!==true&&st.held_resources?.input_held!==true;
+  };
+  const finishRetireIdle=()=>{
+    if(!retireIdlePending||inFlight>0||busy||closing||humanEnding)return;
+    retireIdlePending=false;
+    shutdown().catch(()=>{});
+  };
+  ownership.on('lost',()=>{
+    ownershipLost=true;
+    const retireIdle=canRetireIdle();
+    Promise.resolve()
+      .then(()=>runtime?.stop?.({ownershipLost:true}))
+      .then(()=>{if(!retireIdle)return;if(inFlight>0){retireIdlePending=true;return;}if(!busy&&!closing&&!humanEnding)return shutdown();})
+      .catch(()=>{});
+  });
   const file=path.join(directory,'desktop-session.json');
   try{
     ownership.assertHeld();
@@ -123,6 +141,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
       if(received)return;buffer+=chunk;
       if(Buffer.byteLength(buffer)>1024*1024){received=true;socket.destroy();return;}
       if(!buffer.includes('\n'))return;received=true;
+      inFlight++;
       (async()=>{
         let request;try{request=JSON.parse(buffer.slice(0,buffer.indexOf('\n')));}catch{throw Error('Invalid request');}
         const given=Buffer.from(String(request.secret||''));const expected=Buffer.from(secret);
@@ -224,7 +243,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
           queueIncident(name,reply);
           finished=true;socket.end(JSON.stringify(reply)+'\n');
         }finally{if(!control)busy=false;if(taskOwnership&&name==='computer_ready')try{taskOwnership.settleReady(runtime.status());}catch{}}
-      })().catch(async error=>{const human=['computer_status','computer_stop','computer_shutdown','computer_ready'].includes(ticket?.command)?null:await runtime.awaitHumanStopError?.(error).catch(()=>null);finished=true;const result={ok:false,...(safeWaitMetrics(error.wait_metrics)?{wait_metrics:safeWaitMetrics(error.wait_metrics)}:{}),...(error.delivery_unknown===true||error.code==='input_outcome_unknown'?{delivery_unknown:true,observe_before_continuing:true}:{}),...(error.repeated_failure===true?{repeated_failure:true}:{}),...(Number.isSafeInteger(error.recovery_attempts_remaining)?{recovery_attempts_remaining:error.recovery_attempts_remaining}:{}),error:{code:error.code||'refused',message:error.message,...(error.hint?{hint:error.hint}:{})}};const burst=runtime.constructor?.stoppedBurstResult?.(error);if(burst)result.result=burst;if(human)Object.assign(result,human);Object.assign(result,recoveryAdvice(result,ticket?.command));queueIncident(ticket?.command,result);if(ticket)result.receipt=receipts.finish(ticket,result);socket.end(JSON.stringify(result)+'\n');});
+      })().catch(async error=>{const human=['computer_status','computer_stop','computer_shutdown','computer_ready'].includes(ticket?.command)?null:await runtime.awaitHumanStopError?.(error).catch(()=>null);finished=true;const result={ok:false,...(safeWaitMetrics(error.wait_metrics)?{wait_metrics:safeWaitMetrics(error.wait_metrics)}:{}),...(error.delivery_unknown===true||error.code==='input_outcome_unknown'?{delivery_unknown:true,observe_before_continuing:true}:{}),...(error.repeated_failure===true?{repeated_failure:true}:{}),...(Number.isSafeInteger(error.recovery_attempts_remaining)?{recovery_attempts_remaining:error.recovery_attempts_remaining}:{}),error:{code:error.code||'refused',message:error.message,...(error.hint?{hint:error.hint}:{})}};const burst=runtime.constructor?.stoppedBurstResult?.(error);if(burst)result.result=burst;if(human)Object.assign(result,human);Object.assign(result,recoveryAdvice(result,ticket?.command));queueIncident(ticket?.command,result);if(ticket)result.receipt=receipts.finish(ticket,result);socket.end(JSON.stringify(result)+'\n');}).finally(()=>{inFlight--;finishRetireIdle();});
     });
   });
   server.on('error',()=>shutdown().catch(()=>{}));
@@ -233,6 +252,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(pipe,resolve);});
     if(process.platform==='darwin')pipe={host:'127.0.0.1',port:server.address().port};
     ownership.assertHeld();fs.writeFileSync(temporary,JSON.stringify({pid:process.pid,pipe,secret,...(taskOwnership?{task_protocol:1}:{}),...(coordinator?{global_task_protocol:1}:{}),...(process.platform==='win32'||process.platform==='darwin'?{caller_gate_protocol:1}:{})}),{mode:0o600});fs.renameSync(temporary,file);
+    readyToServe=true;
   }catch(error){try{if(fs.existsSync(temporary))fs.unlinkSync(temporary);}catch{}await shutdown();throw error;}
   expiry=setInterval(()=>{
     if(busy||closing||humanEnding||Date.now()-lastCall<=idleTimeoutMs)return;

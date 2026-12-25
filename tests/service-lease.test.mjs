@@ -236,3 +236,128 @@ test('the updater gives a full installation longer than a controller start to be
  await assert.rejects(update(path.join(testDirectory('tmp'),'never-created'),'check',{adapters:{storage(){},acquireInstallationLease:async(directory,options)=>{asked.push(options);throw Object.assign(Error('stop here'),{code:'test_stop'});}}}),e=>e.code==='test_stop');
  assert.equal(asked.length,1);assert(asked[0]?.startupTimeout>=30000,JSON.stringify(asked[0]));
 });
+
+test('an idle controller that loses ownership retires cleanly so a fresh controller can replace it',async()=>{
+ const dir=temporary();let state='idle',stops=0,closed=0;
+ const runtime={
+  status:()=>({state,task_open:false,approved_apps:[],recovered_task:false,held_resources:{grants:0,input_held:false}}),
+  async stop(opts){stops++;assert.equal(opts?.ownershipLost,true);state='stopped';},
+  async close(){closed++;}
+ };
+ const service=await serveDesktop({directory:dir,runtime,idlePolicy:'release'});
+ try{
+  const serverClosed=once(service.server,'close');
+  process.kill(service.ownership.pid,'SIGKILL');
+  await serverClosed;
+  assert.equal(stops,1);assert.equal(closed,1);
+  assert.equal(fs.existsSync(service.file),false,'retiring idle controller must remove desktop-session.json');
+  const next=await serveDesktop({directory:dir,runtime:{status:()=>({state:'idle',task_open:false}),async close(){}},idlePolicy:'release'});
+  await next.shutdown();
+ }finally{await service.shutdown().catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('an idle controller does not retire on ownership loss when stop confirmation fails',async()=>{
+ const dir=temporary();let state='idle',closed=0;
+ const runtime={
+  status:()=>({state,task_open:false,approved_apps:[],recovered_task:false,held_resources:{grants:0,input_held:false}}),
+  async stop(){state='stopped';throw Object.assign(Error('unconfirmed'),{code:'guardian_stop_unconfirmed'});},
+  async close(){closed++;}
+ };
+ const service=await serveDesktop({directory:dir,runtime,idlePolicy:'release'});
+ try{
+  const session=JSON.parse(fs.readFileSync(service.file));
+  const lost=once(service.ownership,'lost');
+  process.kill(service.ownership.pid,'SIGKILL');
+  await lost;
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(closed,0);assert.equal(fs.existsSync(service.file),true);
+  const status=await request(session,'status');
+  assert.equal(status.controller_ownership_lost,true);
+ }finally{await service.shutdown().catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a controller with an open task or held grant still refuses replacement on ownership loss',async()=>{
+ for(const [label,extra] of [
+  ['open task',{state:'idle',task_open:true,approved_apps:[]}],
+  ['held grant',{state:'idle',task_open:false,approved_apps:[{pid:1}]}],
+  ['held input',{state:'idle',task_open:false,approved_apps:[],held_resources:{grants:0,input_held:true}}],
+  ['recovered task',{state:'idle',task_open:false,approved_apps:[],recovered_task:true}]
+ ]){
+  const dir=temporary();let state=extra.state,closed=0;
+  const runtime={
+   status:()=>({recovered_task:false,held_resources:{grants:0,input_held:false},...extra,state}),
+   async stop(){state='stopped';},
+   async close(){closed++;}
+  };
+  const service=await serveDesktop({directory:dir,runtime,idlePolicy:'release'});
+  try{
+   const lost=once(service.ownership,'lost');
+   process.kill(service.ownership.pid,'SIGKILL');
+   await lost;
+   await new Promise(resolve=>setTimeout(resolve,50));
+   assert.equal(closed,0,label+' must not auto-retire');
+   assert.equal(fs.existsSync(service.file),true,label+' must retain session metadata');
+  }finally{await service.shutdown().catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});}
+ }
+});
+
+test('an in-flight status check that detects idle ownership loss receives its reply before retirement',async()=>{
+ const dir=temporary();let state='idle',closed=0;
+ const runtime={
+  status:()=>({state,task_open:false,approved_apps:[],recovered_task:false,held_resources:{grants:0,input_held:false}}),
+  async stop(){state='stopped';},
+  async close(){closed++;}
+ };
+ const service=await serveDesktop({directory:dir,runtime,idlePolicy:'release'});
+ try{
+  const session=JSON.parse(fs.readFileSync(service.file));
+  const serverClosed=once(service.server,'close');
+  // Simulate synchronous loss detection inside assertHeld() during a status request.
+  const originalAssert=service.ownership.assertHeld;
+  service.ownership.assertHeld=()=>{
+   service.ownership.assertHeld=originalAssert;
+   service.ownership.lost=true;
+   service.ownership.emit('lost',Object.assign(Error('lost'),{code:'service_ownership_lost'}));
+   throw Object.assign(Error('lost'),{code:'service_ownership_lost'});
+  };
+  const status=await request(session,'status');
+  assert.equal(status.ok,true);
+  assert.equal(status.controller_ownership_lost,true);
+  await serverClosed;
+  assert.equal(closed,1);
+  assert.equal(fs.existsSync(service.file),false);
+ }finally{await service.shutdown().catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('desktop start waits for a retiring idle controller and attaches to its replacement transparently',async()=>{
+ const {execFile}=await import('node:child_process');const {promisify}=await import('node:util');const {fileURLToPath}=await import('node:url');
+ const {BUILD_ID,VERSION}=await import('../server/version.mjs');
+ const dir=temporary();let state='idle',second=null;
+ const idleRuntime={
+  status:()=>({state,task_open:false,approved_apps:[],recovered_task:false,held_resources:{grants:0,input_held:false},build_id:BUILD_ID,build_version:VERSION,permission_mode:'standalone'}),
+  async stop(){state='stopped';},
+  async close(){}
+ };
+ const first=await serveDesktop({directory:dir,runtime:idleRuntime,idlePolicy:'release'});
+ const secondStarted=new Promise((resolve,reject)=>{
+  first.server.once('close',()=>{
+   serveDesktop({directory:dir,runtime:{status:()=>({state:'idle',task_open:false,approved_apps:[],recovered_task:false,held_resources:{grants:0,input_held:false},build_id:BUILD_ID,build_version:VERSION,permission_mode:'standalone'}),async close(){}},idlePolicy:'release'})
+    .then(s=>{second=s;resolve(s);},reject);
+  });
+ });
+ try{
+  const originalAssert=first.ownership.assertHeld;
+  first.ownership.assertHeld=()=>{
+   first.ownership.assertHeld=originalAssert;
+   first.ownership.lost=true;
+   first.ownership.emit('lost',Object.assign(Error('lost'),{code:'service_ownership_lost'}));
+   throw Object.assign(Error('lost'),{code:'service_ownership_lost'});
+  };
+  const env={...process.env,AGCU_DATA_DIR:dir,AGCU_PERMISSION_MODE:'standalone'};delete env.CU_PLUGIN_DATA;delete env.CLAUDE_PLUGIN_DATA;
+  const out=(await promisify(execFile)(process.execPath,[fileURLToPath(new URL('../scripts/desktop.mjs',import.meta.url)),'start'],{env,windowsHide:true,timeout:15000})).stdout;
+  const reply=JSON.parse(out.trim().split('\n').pop());
+  await secondStarted;
+  assert.equal(reply.ok,true,out);
+  assert.equal(reply.controller_ownership_lost,false,out);
+ }finally{await first.shutdown().catch(()=>{});await second?.shutdown().catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});}
+});

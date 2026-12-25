@@ -328,7 +328,20 @@ export async function main(){
     if(existing?.ok){
       if(existing.build_id!==BUILD_ID||existing.build_version!==VERSION)throw Object.assign(Error('This skill and the running service use different builds. Do not interrupt an active task or change a pinned deployment. Inspect the intended scope and use a matching installed version.'),{code:'version_mismatch'});
       if(existing.permission_mode!==policy.permission_mode)throw Object.assign(Error('A different permission policy owns the live session. Finish and shutdown its task before using this installed policy; no override was applied.'),{code:'deployment_policy_mismatch'});
-      return printStartup(saved,existing,startup,policy.permission_mode);
+      // An idle controller that lost ownership retires itself after answering
+      // status. Wait briefly for its session file to clear so ready/start can
+      // connect to the replacement instead of failing on the exiting service.
+      const retiringIdle=(command==='ready'||command==='start')&&existing.controller_ownership_lost===true&&existing.task_open===false&&!(existing.approved_apps?.length)&&existing.recovered_task!==true&&existing.held_resources?.input_held!==true&&['idle','stopped'].includes(existing.state);
+      if(retiringIdle){
+        let retired=false;
+        for(let i=0;i<60;i++){
+          let current=null;try{current=JSON.parse(fs.readFileSync(file));}catch{}
+          if(!current||current.pid!==saved.pid||current.secret!==saved.secret){retired=true;break;}
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+        if(retired){saved=null;existing=null;}
+      }
+      if(existing)return printStartup(saved,existing,startup,policy.permission_mode);
     }
     // An unresponsive live service may still be controlling the desktop. Never
     // replace its capability file or create a competing guardian after timeout.
